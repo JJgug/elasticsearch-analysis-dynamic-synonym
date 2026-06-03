@@ -58,6 +58,10 @@ public class RemoteSynonymFile implements SynonymFile {
 
     private String eTags;
 
+    // 暂存 HEAD 请求返回的新值，等 reload 成功后再更新
+    private String pendingLastModified;
+    private String pendingETags;
+
     RemoteSynonymFile(SynonymProperties properties, Analyzer analyzer) {
         env = properties.getEnv();
         this.analyzer = analyzer;
@@ -108,8 +112,13 @@ public class RemoteSynonymFile implements SynonymFile {
             SynonymMap.Builder parser;
 
             parser = getSynonymParser(rulesReader, format, expand, lenient, analyzer);
-            return parser.build();
+            SynonymMap result = parser.build();
+            // reload 成功，确认 pending 的状态更新
+            commitPendingHeaders();
+            return result;
         } catch (Exception e) {
+            // reload 失败，丢弃 pending 状态，下次轮询仍用旧值重试
+            clearPendingHeaders();
             logger.error("reload remote synonym {} error!", location, e);
             throw new IllegalArgumentException(
                     "could not reload remote synonyms file to build synonyms",
@@ -211,16 +220,17 @@ public class RemoteSynonymFile implements SynonymFile {
         try {
             response = executeHttpRequest(head);
             if (response.getStatusLine().getStatusCode() == 200) { // 返回200 才做操作
-                if (!response.getLastHeader(LAST_MODIFIED_HEADER).getValue()
-                        .equalsIgnoreCase(lastModified)
-                        || !response.getLastHeader(ETAG_HEADER).getValue()
-                        .equalsIgnoreCase(eTags)) {
+                String newLastModified = response.getLastHeader(LAST_MODIFIED_HEADER) == null ? null
+                        : response.getLastHeader(LAST_MODIFIED_HEADER).getValue();
+                String newETags = response.getLastHeader(ETAG_HEADER) == null ? null
+                        : response.getLastHeader(ETAG_HEADER).getValue();
 
-                    lastModified = response.getLastHeader(LAST_MODIFIED_HEADER) == null ? null
-                            : response.getLastHeader(LAST_MODIFIED_HEADER)
-                            .getValue();
-                    eTags = response.getLastHeader(ETAG_HEADER) == null ? null
-                            : response.getLastHeader(ETAG_HEADER).getValue();
+                if (!isHeaderEqual(newLastModified, lastModified)
+                        || !isHeaderEqual(newETags, eTags)) {
+
+                    // 先存到 pending，等 reloadSynonymMap 成功后再正式更新
+                    pendingLastModified = newLastModified;
+                    pendingETags = newETags;
                     return true;
                 }
             } else if (response.getStatusLine().getStatusCode() == 304) {
@@ -239,5 +249,37 @@ public class RemoteSynonymFile implements SynonymFile {
             }
         }
         return false;
+    }
+
+    /**
+     * 比较两个 header 值是否相等，处理 null 情况
+     */
+    private static boolean isHeaderEqual(String a, String b) {
+        if (a == b) {
+            return true;
+        }
+        if (a == null || b == null) {
+            return false;
+        }
+        return a.equalsIgnoreCase(b);
+    }
+
+    /**
+     * reload 成功后确认 pending 的状态更新
+     */
+    private void commitPendingHeaders() {
+        if (pendingLastModified != null || pendingETags != null) {
+            this.lastModified = pendingLastModified;
+            this.eTags = pendingETags;
+            clearPendingHeaders();
+        }
+    }
+
+    /**
+     * reload 失败时丢弃 pending 状态，下次轮询仍用旧值重试
+     */
+    private void clearPendingHeaders() {
+        pendingLastModified = null;
+        pendingETags = null;
     }
 }

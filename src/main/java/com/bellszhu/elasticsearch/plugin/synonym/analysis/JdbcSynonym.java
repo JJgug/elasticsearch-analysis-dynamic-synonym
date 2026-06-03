@@ -25,6 +25,8 @@ public class JdbcSynonym implements SynonymFile {
     protected final SynonymProperties properties;
     protected final Analyzer analyzer;
     protected int version;
+    // 暂存 DB 返回的新版本号，等 reload 成功后再更新
+    protected int pendingVersion = -1;
 
     JdbcSynonym(SynonymProperties properties, Analyzer analyzer) {
         this.properties = properties;
@@ -37,11 +39,33 @@ public class JdbcSynonym implements SynonymFile {
     public SynonymMap reloadSynonymMap() {
         try {
             logger.info("start reload jdbc synonym from {}", properties.getUri());
-            return SynonymMapHelper.parse(getReader(), properties, analyzer);
+            SynonymMap result = SynonymMapHelper.parse(getReader(), properties, analyzer);
+            // reload 成功，确认 pending 的版本更新
+            commitPendingVersion();
+            return result;
         } catch (Exception e) {
+            // reload 失败，丢弃 pending，下次轮询仍用旧版本号重试
+            clearPendingVersion();
             logger.error("reload jdbc synonym {} error!", properties.getUri(), e);
             throw new IllegalArgumentException("could not reload jdbc synonyms to build synonyms", e);
         }
+    }
+
+    /**
+     * reload 成功后确认 pending 的版本更新
+     */
+    private void commitPendingVersion() {
+        if (pendingVersion > version) {
+            this.version = pendingVersion;
+        }
+        clearPendingVersion();
+    }
+
+    /**
+     * reload 失败时丢弃 pending，下次轮询仍用旧版本号重试
+     */
+    private void clearPendingVersion() {
+        pendingVersion = -1;
     }
 
     @Override
@@ -50,9 +74,12 @@ public class JdbcSynonym implements SynonymFile {
         if (persistence <= 0) {
             return false;
         }
-        boolean result = persistence > version;
-        version = persistence;
-        return result;
+        if (persistence > version) {
+            // 先存到 pending，等 reloadSynonymMap 成功后再正式更新
+            pendingVersion = persistence;
+            return true;
+        }
+        return false;
     }
 
     @Override

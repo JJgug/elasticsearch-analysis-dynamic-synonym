@@ -16,6 +16,7 @@ import org.elasticsearch.index.analysis.CustomAnalyzer;
 import org.elasticsearch.index.analysis.TokenFilterFactory;
 import org.elasticsearch.index.analysis.TokenizerFactory;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
@@ -38,8 +39,9 @@ public class DynamicSynonymTokenFilterFactory extends AbstractTokenFilterFactory
         return thread;
     });
     private volatile ScheduledFuture<?> scheduledFuture;
-    protected SynonymMap synonymMap;
-    protected Map<AbsSynonymFilter, Integer> dynamicSynonymFilters = new WeakHashMap<>();
+    protected volatile SynonymMap synonymMap;
+    protected final Map<AbsSynonymFilter, Integer> dynamicSynonymFilters =
+            Collections.synchronizedMap(new WeakHashMap<>());
     protected final Environment environment;
     protected final AnalysisMode analysisMode;
     protected final SynonymProperties properties;
@@ -180,9 +182,12 @@ public class DynamicSynonymTokenFilterFactory extends AbstractTokenFilterFactory
         public void run() {
             if (synonymFile.isNeedReloadSynonymMap()) {
                 synonymMap = synonymFile.reloadSynonymMap();
-                for (AbsSynonymFilter dynamicSynonymFilter : dynamicSynonymFilters.keySet()) {
-                    dynamicSynonymFilter.update(synonymMap);
-                    logger.info("success reload synonym");
+                // Collections.synchronizedMap 迭代必须在外层手动同步
+                synchronized (dynamicSynonymFilters) {
+                    for (AbsSynonymFilter dynamicSynonymFilter : dynamicSynonymFilters.keySet()) {
+                        dynamicSynonymFilter.update(synonymMap);
+                        logger.info("success reload synonym");
+                    }
                 }
             }
         }
